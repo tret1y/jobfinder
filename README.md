@@ -89,18 +89,6 @@ APP_ENV=dev
 .venv/bin/python bot.py
 ```
 
-## Запуск как службы (systemd)
-
-```bash
-sudo cp deploy/jobfinder.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now jobfinder
-journalctl -u jobfinder -f
-```
-
-Юнит в поставке рассчитан на пользователя `deploy` (см. `deploy/DEPLOY.md`);
-при другом имени поправьте поле `User=`.
-
 ## Команды в боте
 
 Доступны только владельцу (`OWNER_ID`). Остальным бот отвечает
@@ -126,8 +114,7 @@ jobfinder/
 │   └── telegram.py    чтение t.me/s/<канал>
 ├── bot.py             бот, команды, кнопки, расписание
 ├── check_channels.py  разовая проверка живучести каналов
-├── test_filter.py     тесты фильтра на примерах
-└── deploy/            юнит systemd и инструкция по серверу
+└── test_filter.py     тесты фильтра на примерах
 ```
 
 ## Как работает проход
