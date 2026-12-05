@@ -19,6 +19,7 @@ from telegram.ext import (
 
 from filter import classify
 from settings import Settings, ensure_env_permissions, load_secrets, load_settings
+from sources import kwork_mail
 from sources.freelancly import fetch_section
 from sources.telegram import fetch_channel
 from store import Post, Store
@@ -111,6 +112,21 @@ async def _collect(ctx: ContextTypes.DEFAULT_TYPE, stats: RunStats) -> None:
         log.info("sources.enabled = false, пропускаю обход источников")
         return
 
+    if kwork_mail.enabled():
+        try:
+            posts, cursor = await asyncio.to_thread(
+                kwork_mail.fetch_mail, store.get_kv("kwork_mail_cursor") or "", settings.max_age_hours
+            )
+        except Exception as exc:
+            log.warning("Kwork IMAP: %s", type(exc).__name__)
+            _source_health(store, "kwork", error="ошибка чтения почты")
+            stats.source_errors += 1
+        else:
+            total_fetched += len(posts)
+            await _process_posts(ctx, posts, "job", "kwork", stats)
+            store.set_kv("kwork_mail_cursor", cursor)
+            _source_health(store, "kwork", count=len(posts), incremental=True)
+
     async with httpx.AsyncClient(follow_redirects=True) as client:
         # 1. Агрегатор freelancly — основной поток (FL.ru, Kwork, Freelance.ru).
         for section in settings.freelancly_sections:
@@ -119,11 +135,11 @@ async def _collect(ctx: ContextTypes.DEFAULT_TYPE, stats: RunStats) -> None:
                 posts = await fetch_section(client, section)
             except Exception as exc:  # noqa: BLE001
                 log.warning("freelancly/%s: %s", section, exc)
-                _source_health(store, source, "ошибка чтения", False)
+                _source_health(store, source, error="ошибка чтения")
                 stats.source_errors += 1
                 posts = []
             else:
-                _source_health(store, source, f"получено {len(posts)}", bool(posts))
+                _source_health(store, source, count=len(posts))
             if not posts:
                 log.warning("freelancly/%s: заказы не получены", section)
             total_fetched += len(posts)
@@ -136,7 +152,7 @@ async def _collect(ctx: ContextTypes.DEFAULT_TYPE, stats: RunStats) -> None:
                 continue
             result = await fetch_channel(client, channel.name, channel.kind)
             if result.error:
-                _source_health(store, channel.name, result.error[:100], False)
+                _source_health(store, channel.name, error=result.error[:100])
                 stats.source_errors += 1
                 log.warning("источник %s: %s", channel.name, result.error)
                 await asyncio.sleep(settings.throttle_seconds)
@@ -145,28 +161,40 @@ async def _collect(ctx: ContextTypes.DEFAULT_TYPE, stats: RunStats) -> None:
             # проход. t.me/s/<канал> и так отдаёт не больше ~20, но ограничение
             # из конфига должно реально что-то ограничивать, а не просто лежать.
             posts = result.posts[: settings.posts_per_channel]
-            _source_health(store, channel.name, f"получено {len(posts)}", bool(posts))
+            _source_health(store, channel.name, count=len(result.posts))
             total_fetched += len(posts)
             await _process_posts(ctx, posts, channel.kind, channel.name, stats)
             await asyncio.sleep(settings.throttle_seconds)
 
-    await _check_silence(ctx, total_fetched)
+    has_feeds = bool(settings.freelancly_sections or any(c.enabled for c in settings.channels))
+    stalled = total_fetched == 0 and (has_feeds or stats.source_errors > 0)
+    await _check_silence(ctx, stalled)
 
 
-def _source_health(store: Store, source: str, message: str, has_posts: bool) -> None:
+def _source_health(
+    store: Store, source: str, *, count: int = 0, error: str = "", incremental: bool = False
+) -> None:
+    store.set_kv(f"source_error:{source}", error)
+    if error:
+        store.set_kv(f"misses:{source}", "0")
+        return
+
+    now = datetime.now(timezone.utc).strftime("%d.%m %H:%M UTC")
+    store.set_kv(f"last_success:{source}", now)
+    message = f"новых проектов: {count}" if incremental else f"получено {count}"
     store.set_kv(f"health:{source}", message)
-    misses = 0 if has_posts else int(store.get_kv(f"misses:{source}") or 0) + 1
+    misses = 0 if count or incremental else int(store.get_kv(f"misses:{source}") or 0) + 1
     store.set_kv(f"misses:{source}", str(misses))
-    if has_posts:
-        store.set_kv(f"last_posts:{source}", datetime.now(timezone.utc).strftime("%d.%m %H:%M UTC"))
+    if count:
+        store.set_kv(f"last_posts:{source}", now)
 
 
-async def _check_silence(ctx: ContextTypes.DEFAULT_TYPE, total_fetched: int) -> None:
+async def _check_silence(ctx: ContextTypes.DEFAULT_TYPE, stalled: bool) -> None:
     store: Store = ctx.application.bot_data["store"]
     secrets = ctx.application.bot_data["secrets"]
 
     streak = int(store.get_kv("empty_streak") or "0")
-    streak = streak + 1 if total_fetched == 0 else 0
+    streak = streak + 1 if stalled else 0
     store.set_kv("empty_streak", str(streak))
 
     # Уведомляем только на пороге: шуметь каждый проход при длинной аварии
@@ -396,12 +424,21 @@ async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if settings.sources_enabled:
         names = [f"freelancly/{section}" for section in settings.freelancly_sections]
         names.extend(c.name for c in settings.channels if c.enabled)
+        if kwork_mail.enabled():
+            names.append("kwork")
         for name in names:
-            state = store.get_kv(f"health:{name}") or "ещё не проверялся"
+            last_success = store.get_kv(f"last_success:{name}")
+            error = store.get_kv(f"source_error:{name}")
+            state = store.get_kv(f"health:{name}") if last_success else None
             last_posts = store.get_kv(f"last_posts:{name}") or "ещё не было"
-            misses = int(store.get_kv(f"misses:{name}") or 0)
+            misses = int(store.get_kv(f"misses:{name}") or 0) if last_success else 0
             warning = f" ⚠️ без постов {misses} проверок" if misses >= _SILENCE_THRESHOLD else ""
-            lines.append(f"{name}: {state}; посты: {last_posts}{warning}")
+            outcome = f"ошибка: {error}" if error else state or "ещё не проверялся"
+            lines.append(
+                f"{name}: {outcome}\n"
+                f"  Успешная проверка: {last_success or 'ещё не было'} · "
+                f"Последняя находка: {last_posts}{warning}"
+            )
     failed = store.retryable_deliveries(secrets.recipients, MAX_SEND_ATTEMPTS, settings.max_age_hours)
     lines.append(f"Недоставленных сообщений с исчерпанными попытками (актуальные): {failed}")
     if failed:

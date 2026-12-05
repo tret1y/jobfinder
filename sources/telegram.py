@@ -76,5 +76,15 @@ async def fetch_channel(client: httpx.AsyncClient, name: str, kind: str) -> Fetc
         # Канал часто отвечает заглушкой, если он приватный или не существует.
         if "tgme_page_icon" in resp.text and "tgme_channel_info" not in resp.text:
             return FetchResult(source=name, posts=[], error="канал не публичен или не существует")
-        return FetchResult(source=name, posts=[], error="постов не найдено")
+        if "tgme_channel_info" not in resp.text:
+            return FetchResult(source=name, posts=[], error="не удалось распознать страницу канала")
+    # Номер сообщения растёт внутри канала и доступен даже у постов без даты.
+    posts.sort(key=_message_number, reverse=True)
     return FetchResult(source=name, posts=posts)
+
+
+def _message_number(post: Post) -> int:
+    try:
+        return int(post.post_id.rsplit("/", 1)[-1])
+    except ValueError:
+        return -1

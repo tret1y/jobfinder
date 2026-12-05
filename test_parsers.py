@@ -20,6 +20,26 @@ class ParserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(post.published_at, "2026-11-01")
         self.assertIn("Описание проекта", post.text)
 
+    async def test_telegram_orders_by_message_number_before_limit(self):
+        page = "".join(
+            f'<div class="tgme_widget_message" data-post="sample/{number}">'
+            '<div class="tgme_widget_message_text">Python</div></div>'
+            for number in (9, 41, 12)
+        )
+        transport = httpx.MockTransport(lambda req: httpx.Response(200, text=page))
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await fetch_channel(client, "sample", "job")
+        self.assertEqual([post.post_id for post in result.posts[:2]], ["sample/41", "sample/12"])
+
+    async def test_telegram_empty_channel_and_unrecognized_page(self):
+        for page, failed in [('<div class="tgme_channel_info"></div>', False), ("", True)]:
+            with self.subTest(page=page):
+                transport = httpx.MockTransport(lambda req: httpx.Response(200, text=page))
+                async with httpx.AsyncClient(transport=transport) as client:
+                    result = await fetch_channel(client, "sample", "job")
+                self.assertEqual(result.posts, [])
+                self.assertEqual(result.error is not None, failed)
+
     async def test_telegram_message(self):
         page = """<div class="tgme_widget_message" data-post="sample/42">
             <div class="tgme_widget_message_text">Python<br>API</div>

@@ -63,8 +63,24 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         with patch("bot.fetch_section", side_effect=[TimeoutError(), []]):
             stats = await bot.collect(self.ctx)
         self.assertEqual(stats.source_errors, 1)
-        self.assertEqual(self.store.get_kv("health:freelancly/x"), "ошибка чтения")
+        self.assertEqual(self.store.get_kv("source_error:freelancly/x"), "ошибка чтения")
+        self.assertIsNone(self.store.get_kv("last_success:freelancly/x"))
         self.assertEqual(self.store.get_kv("health:freelancly/y"), "получено 0")
+        self.assertTrue(self.store.get_kv("last_success:freelancly/y"))
+
+    async def test_empty_kwork_poll_is_healthy(self):
+        self.ctx.application.bot_data["settings"] = replace(
+            self.settings, sources_enabled=True, channels=[], freelancly_sections=[])
+        with patch("bot.kwork_mail.enabled", return_value=True), patch(
+            "bot.kwork_mail.fetch_mail", return_value=([], "1:42")
+        ):
+            for _ in range(3):
+                stats = await bot.collect(self.ctx)
+        self.assertEqual(stats.source_errors, 0)
+        self.assertEqual(self.store.get_kv("empty_streak"), "0")
+        self.assertEqual(self.store.get_kv("misses:kwork"), "0")
+        self.assertTrue(self.store.get_kv("last_success:kwork"))
+        self.send.assert_not_awaited()
 
     async def test_retry_only_current_failed_recipient(self):
         self.send.side_effect = [None, TimeoutError()]
@@ -81,10 +97,17 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.store.retryable_deliveries([11, 22], 1, 72), 0)
 
     def test_source_history_survives_empty_checks(self):
-        bot._source_health(self.store, "feed", "получено 1", True)
+        bot._source_health(self.store, "feed", count=1)
         last = self.store.get_kv("last_posts:feed")
         self.assertTrue(last)
         for _ in range(3):
-            bot._source_health(self.store, "feed", "получено 0", False)
+            bot._source_health(self.store, "feed", count=0)
         self.assertEqual(self.store.get_kv("last_posts:feed"), last)
         self.assertEqual(self.store.get_kv("misses:feed"), "3")
+        success = self.store.get_kv("last_success:feed")
+        bot._source_health(self.store, "feed", error="HTTP 503")
+        self.assertEqual(self.store.get_kv("source_error:feed"), "HTTP 503")
+        self.assertEqual(self.store.get_kv("last_success:feed"), success)
+        self.assertEqual(self.store.get_kv("last_posts:feed"), last)
+        bot._source_health(self.store, "feed", count=0)
+        self.assertEqual(self.store.get_kv("source_error:feed"), "")
