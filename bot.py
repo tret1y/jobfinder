@@ -1,0 +1,437 @@
+from __future__ import annotations
+
+import asyncio
+import html
+import logging
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import httpx
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+)
+
+from filter import classify
+from settings import Settings, ensure_env_permissions, load_secrets, load_settings
+from sources.freelancly import fetch_section
+from sources.telegram import fetch_channel
+from store import Post, Store
+
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = BASE_DIR / "jobfinder.db"
+
+# Сколько раз пытаться отправить заказ, прежде чем снять его с очереди.
+MAX_SEND_ATTEMPTS = 5
+
+
+def _is_too_old(published_at: str | None, max_age_hours: int) -> bool:
+    """True, если пост старше max_age_hours. Посты без даты старыми не считаются."""
+    if not published_at:
+        return False
+    try:
+        dt = datetime.fromisoformat(published_at.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - dt) > timedelta(hours=max_age_hours)
+
+logging.basicConfig(
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    level=logging.INFO,
+)
+log = logging.getLogger("jobfinder")
+
+# httpx на INFO пишет полный URL запроса, а в URL Telegram лежит токен бота.
+# Поднимаем уровень до WARNING, чтобы токен не попадал в journald.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+# ─── сбор заказов ──────────────────────────────────────────────────────────
+
+
+# Сколько проходов подряд без единого полученного поста считать поломкой
+# источника (вёрстка сайта поменялась, каналы недоступны) и предупредить владельца.
+_SILENCE_THRESHOLD = 3
+
+
+async def collect(ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    settings: Settings = ctx.application.bot_data["settings"]
+    store: Store = ctx.application.bot_data["store"]
+
+    # Сначала повторяем то, что не удалось отправить в прошлый раз
+    # (Telegram временно не ответил, лимит на сообщения и т.п.) — иначе
+    # такой заказ потерян навсегда: он уже лежит в posts и post_seen()
+    # больше не даст его обработать как новый.
+    # max_attempts спасает от вечного ретрая, если получатель заблокировал
+    # бота: после N попыток запись снимается с очереди.
+    for row in store.pending(max_attempts=MAX_SEND_ATTEMPTS):
+        pending_post = Post(
+            source=row["source"],
+            post_id=row["post_id"],
+            url=row["url"],
+            text=row["text"],
+            published_at=row["published_at"],
+        )
+        categories = row["categories"].split(",") if row["categories"] else []
+        await _send_order(ctx, row["id"], pending_post, categories, "job", row["source"])
+
+    # Состояния категорий читаем один раз за проход: внутри прохода они
+    # не меняются, а вызов на каждый из 15 источников — лишние запросы к БД.
+    ctx.application.bot_data["_category_states"] = store.all_category_states()
+
+    total_fetched = 0
+    if not settings.sources_enabled:
+        log.info("sources.enabled = false, пропускаю обход источников")
+        return
+
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        # 1. Агрегатор freelancly — основной поток (FL.ru, Kwork, Freelance.ru).
+        for section in settings.freelancly_sections:
+            try:
+                posts = await fetch_section(client, section)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("freelancly/%s: %s", section, exc)
+                posts = []
+            if not posts:
+                log.warning("freelancly/%s: заказы не получены", section)
+            total_fetched += len(posts)
+            await _process_posts(ctx, posts, "job", f"freelancly/{section}")
+            await asyncio.sleep(settings.throttle_seconds)
+
+        # 2. Telegram-каналы — дополнительный поток.
+        for channel in settings.channels:
+            if not channel.enabled:
+                continue
+            result = await fetch_channel(client, channel.name, channel.kind)
+            if result.error:
+                log.warning("источник %s: %s", channel.name, result.error)
+                await asyncio.sleep(settings.throttle_seconds)
+                continue
+            # posts_per_channel: сколько последних постов канала смотрим за
+            # проход. t.me/s/<канал> и так отдаёт не больше ~20, но ограничение
+            # из конфига должно реально что-то ограничивать, а не просто лежать.
+            posts = result.posts[: settings.posts_per_channel]
+            total_fetched += len(posts)
+            await _process_posts(ctx, posts, channel.kind, channel.name)
+            await asyncio.sleep(settings.throttle_seconds)
+
+    await _check_silence(ctx, total_fetched)
+
+
+async def _check_silence(ctx: ContextTypes.DEFAULT_TYPE, total_fetched: int) -> None:
+    store: Store = ctx.application.bot_data["store"]
+    secrets = ctx.application.bot_data["secrets"]
+
+    streak = int(store.get_kv("empty_streak") or "0")
+    streak = streak + 1 if total_fetched == 0 else 0
+    store.set_kv("empty_streak", str(streak))
+
+    # Уведомляем только на пороге: шуметь каждый проход при длинной аварии
+    # (парсер сломался на несколько дней) — хуже, чем промолчать.
+    # Текущее состояние всегда видно в /status.
+    if streak == _SILENCE_THRESHOLD:
+        try:
+            await ctx.bot.send_message(
+                chat_id=secrets.owner_id,
+                text=(
+                    f"⚠️ Источники не отдали ни одного поста за {_SILENCE_THRESHOLD} "
+                    "проходов подряд. Похоже, что-то сломалось (вёрстка сайта, "
+                    "доступность каналов) — проверьте /check и логи."
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 — предупреждение не критично
+            log.error("не удалось отправить предупреждение о тишине источников: %s", exc)
+
+
+async def _process_posts(
+    ctx: ContextTypes.DEFAULT_TYPE,
+    posts: list,
+    kind: str,
+    channel_name: str,
+) -> None:
+    settings: Settings = ctx.application.bot_data["settings"]
+    store: Store = ctx.application.bot_data["store"]
+    # Состояния категорий передаёт collect(): читать их заново внутри
+    # каждого источника — лишние запросы к БД в горячем цикле.
+    category_states: dict[str, bool] = ctx.application.bot_data.get(
+        "_category_states", {}
+    )
+
+    for post in posts:
+        # Один заказ из freelancly лежит в нескольких рубриках. Идентифицируем
+        # его только по номеру заказа, иначе он придёт повторно из каждой рубрики.
+        dedup_source = "freelancly" if post.source.startswith("freelancly/") else post.source
+        if store.post_seen(dedup_source, post.post_id):
+            continue
+        post = Post(
+            source=dedup_source,
+            post_id=post.post_id,
+            url=post.url,
+            text=post.text,
+            published_at=post.published_at,
+            budget=post.budget,
+        )
+
+        # Заказы старше N часов не отправляем: при первом запуске
+        # иначе вывалится вся история канала.
+        too_old = _is_too_old(post.published_at, settings.max_age_hours)
+
+        match = classify(post.text, settings, category_states, budget_hint=post.budget)
+        row_id = store.add_post(post, match.categories, match.excluded_by)
+        if row_id is None or not match.is_relevant or too_old:
+            continue
+        await _send_order(ctx, row_id, post, match.categories, kind, channel_name)
+
+
+async def _send_order(
+    ctx: ContextTypes.DEFAULT_TYPE,
+    row_id: int,
+    post,
+    categories: list[str],
+    kind: str,
+    channel_name: str,
+) -> None:
+    settings: Settings = ctx.application.bot_data["settings"]
+    secrets = ctx.application.bot_data["secrets"]
+    store: Store = ctx.application.bot_data["store"]
+
+    labels = []
+    for key in categories:
+        category = settings.categories.get(key)
+        labels.append(category.title if category else key)
+    category_line = " · ".join(labels) if labels else "без категории"
+
+    # ZWJ (‍) между эмодзи — без него телеграм рисует два отдельных
+    # символа «человек» + «кейс» вместо одного «офисный работник».
+    prefix = "🧑‍💼 Предприниматели" if kind == "entrepreneur" else "💼 Заказ"
+    text = html.escape(post.text)
+    if len(text) > 3000:
+        text = text[:3000] + "…"
+
+    body = (
+        f"{prefix}\n"
+        f"<b>Категории:</b> {html.escape(category_line)}\n"
+        f"<b>Источник:</b> @{html.escape(channel_name)}\n"
+        f"{'─' * 20}\n"
+        f"{text}\n"
+        f"{'─' * 20}\n"
+        f'<a href="{html.escape(post.url or "")}">Открыть в канале</a>'
+    )
+
+    # У каждого получателя — свой try: сбой у одного (заблокировал бота,
+    # «chat not found») не должен останавливать рассылку остальным.
+    sent_any = False
+    last_error = ""
+    for chat_id in secrets.recipients:
+        try:
+            await ctx.bot.send_message(
+                chat_id=chat_id,
+                text=body,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+            sent_any = True
+        except Exception as exc:  # noqa: BLE001 — не хотим ронять цикл из-за одного получателя
+            last_error = str(exc)[:200]
+            log.error("не удалось отправить заказ %s получателю %s: %s", row_id, chat_id, exc)
+        await asyncio.sleep(0.3)  # не упираться в лимит Telegram на сообщения в секунду
+
+    # sent=1 только при реальной отправке: иначе неудачный заказ навсегда
+    # потерян — post_seen() больше не даст его обработать как новый.
+    # Непосланные заказы подхватит store.pending() на следующем проходе.
+    if sent_any:
+        store.mark_sent(row_id)
+        return
+
+    # Не дошло ни до одного получателя. Считаем попытку: если их накопилось
+    # слишком много (например, получатель заблокировал бота и конфиг
+    # поправлен не будет), запись выходит из очереди вместо вечного ретрая.
+    attempts = store.bump_attempt(row_id)
+    if attempts >= MAX_SEND_ATTEMPTS:
+        store.give_up(row_id, f"{attempts} попыток, последний сбой: {last_error}")
+        log.error("заказ %s снят с очереди после %s попыток", row_id, attempts)
+
+
+# ─── команды ───────────────────────────────────────────────────────────────
+
+
+def _is_owner(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> bool:
+    secrets = ctx.application.bot_data["secrets"]
+    user = update.effective_user
+    return user is not None and user.id == secrets.owner_id
+
+
+def _categories_keyboard(settings: Settings, store: Store) -> InlineKeyboardMarkup:
+    states = store.all_category_states()
+    rows = []
+    for key, category in settings.categories.items():
+        enabled = states.get(key, category.enabled)
+        mark = "✅" if enabled else "⬜"
+        rows.append(
+            [InlineKeyboardButton(f"{mark} {category.title}", callback_data=f"toggle:{key}")]
+        )
+    return InlineKeyboardMarkup(rows)
+
+
+async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_owner(update, ctx):
+        await update.message.reply_text("Бот приватный.")
+        return
+    await update.message.reply_text(
+        "Бот поиска заказов.\n\n"
+        "/categories — включить или выключить категории\n"
+        "/status — что происходит сейчас\n"
+        "/pause и /resume — остановить и возобновить поиск\n"
+        "/check — проверить источники прямо сейчас"
+    )
+
+
+async def cmd_categories(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_owner(update, ctx):
+        return
+    settings: Settings = ctx.application.bot_data["settings"]
+    store: Store = ctx.application.bot_data["store"]
+    await update.message.reply_text(
+        "Нажмите на категорию, чтобы включить или выключить:",
+        reply_markup=_categories_keyboard(settings, store),
+    )
+
+
+async def on_toggle(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    # Отвечаем в любом случае: иначе у чужого пользователя кнопка
+    # будет вечно «крутиться», раз Telegram не получит answerCallbackQuery.
+    await query.answer()
+    if not _is_owner(update, ctx):
+        return
+    settings: Settings = ctx.application.bot_data["settings"]
+    store: Store = ctx.application.bot_data["store"]
+
+    _, key = query.data.split(":", 1)
+    category = settings.categories.get(key)
+    if category is None:
+        await query.edit_message_text("Категория не найдена.")
+        return
+    states = store.all_category_states()
+    current = states.get(key, category.enabled)
+    store.set_category_enabled(key, not current)
+    await query.edit_message_reply_markup(reply_markup=_categories_keyboard(settings, store))
+
+
+async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_owner(update, ctx):
+        return
+    settings: Settings = ctx.application.bot_data["settings"]
+    store: Store = ctx.application.bot_data["store"]
+    secrets = ctx.application.bot_data["secrets"]
+
+    paused = store.get_kv("paused") == "1"
+    states = store.all_category_states()
+    active = [
+        c.title
+        for key, c in settings.categories.items()
+        if states.get(key, c.enabled)
+    ]
+    last = store.get_kv("last_run") or "ещё не запускался"
+    silent = store.get_kv("empty_streak")
+
+    lines = [
+        f"Окружение: {secrets.app_env}",
+        f"Поиск: {'на паузе' if paused else 'работает'}",
+        f"Проверка каждые {settings.check_every_minutes} мин",
+        f"Последний проход: {last}",
+        f"Активные категории: {', '.join(active) if active else 'нет'}",
+        f"Источников подключено: {sum(1 for c in settings.channels if c.enabled)}",
+    ]
+    if silent and silent != "0":
+        lines.append(
+            f"⚠️ Источники молчат уже {silent} проход(ов) подряд — "
+            f"возможно, сломались каналы или вёрстка агрегатора."
+        )
+    await update.message.reply_text("\n".join(lines))
+
+
+async def cmd_pause(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_owner(update, ctx):
+        return
+    store: Store = ctx.application.bot_data["store"]
+    store.set_kv("paused", "1")
+    await update.message.reply_text("Поиск остановлен. /resume — возобновить.")
+
+
+async def cmd_resume(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_owner(update, ctx):
+        return
+    store: Store = ctx.application.bot_data["store"]
+    store.set_kv("paused", "0")
+    await update.message.reply_text("Поиск возобновлён.")
+
+
+async def cmd_check(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_owner(update, ctx):
+        return
+    store: Store = ctx.application.bot_data["store"]
+    if store.get_kv("paused") == "1":
+        await update.message.reply_text("Поиск на паузе, сначала /resume.")
+        return
+    await update.message.reply_text("Проверяю источники…")
+    store.set_kv("last_run", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    await collect(ctx)
+
+
+async def scheduled(ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    store: Store = ctx.application.bot_data["store"]
+    if store.get_kv("paused") == "1":
+        return
+    store.set_kv("last_run", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    await collect(ctx)
+
+
+# ─── запуск ────────────────────────────────────────────────────────────────
+
+
+def main() -> None:
+    ensure_env_permissions()
+    secrets = load_secrets()
+    if not secrets.telegram_token:
+        raise SystemExit("Нет TELEGRAM_BOT_TOKEN. Скопируйте .env.example в .env и заполните.")
+
+    settings = load_settings()
+    store = Store(DB_PATH)
+    store.seed_categories(
+        {key: (c.title, c.enabled) for key, c in settings.categories.items()}
+    )
+
+    app = Application.builder().token(secrets.telegram_token).build()
+    app.bot_data["settings"] = settings
+    app.bot_data["store"] = store
+    app.bot_data["secrets"] = secrets
+
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_start))
+    app.add_handler(CommandHandler("categories", cmd_categories))
+    app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("pause", cmd_pause))
+    app.add_handler(CommandHandler("resume", cmd_resume))
+    app.add_handler(CommandHandler("check", cmd_check))
+    app.add_handler(CallbackQueryHandler(on_toggle, pattern=r"^toggle:"))
+
+    app.job_queue.run_repeating(
+        scheduled,
+        interval=settings.check_every_minutes * 60,
+        first=5,
+    )
+
+    log.info("запуск, проверка каждые %s мин", settings.check_every_minutes)
+    app.run_polling(poll_interval=settings.poll_interval_seconds, drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()

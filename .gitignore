@@ -1,0 +1,6 @@
+.env
+jobfinder.db
+channels_report.txt
+__pycache__/
+*.pyc
+.venv/
