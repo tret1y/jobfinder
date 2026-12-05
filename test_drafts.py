@@ -5,6 +5,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from telegram.error import BadRequest
 
 from drafts import CONTACT, on_draft
 from store import Post, Store
@@ -48,3 +49,12 @@ class DraftTests(unittest.IsolatedAsyncioTestCase):
     def test_contact_mask(self):
         text = "API 50 000 ₽ user@mail.ru @user +7 (999) 123-45-67 https://t.me/user"
         self.assertEqual(CONTACT.sub("#", text), "API 50 000 ₽ # # # #")
+
+    async def test_expired_callback_still_returns_draft(self):
+        update = self.query("Заказ")
+        update.callback_query.answer.side_effect = BadRequest("Query is too old and response timeout expired")
+        with patch("drafts.generate", return_value="Отклик") as api:
+            await on_draft(update, self.ctx)
+            await on_draft(update, self.ctx)
+            api.assert_awaited_once()
+        self.assertEqual(update.callback_query.message.reply_text.await_count, 2)

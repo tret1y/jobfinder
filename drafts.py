@@ -4,6 +4,7 @@ import re
 import time
 
 import httpx
+from telegram.error import BadRequest
 
 
 CONTACT = re.compile(
@@ -37,6 +38,15 @@ async def generate(key, profile, order):
     return content.strip()[:3000]
 
 
+async def acknowledge_draft(query, text=None):
+    try:
+        await query.answer(text)
+    except BadRequest as exc:
+        # Просроченное всплывающее уведомление не мешает ответить в личный чат.
+        if "query is too old" not in str(exc).lower():
+            raise
+
+
 async def on_draft(update, ctx):
     query = update.callback_query
     data = ctx.application.bot_data
@@ -53,7 +63,7 @@ async def on_draft(update, ctx):
         await query.answer("Заказ недоступен.", show_alert=True)
         return
     if order["cached"]:
-        await query.answer()
+        await acknowledge_draft(query)
         await query.message.reply_text(order["cached"], disable_web_page_preview=True)
         return
     active = data.setdefault("draft_active", set())
@@ -65,7 +75,7 @@ async def on_draft(update, ctx):
     active.add(uid)
     starts[uid] = now
     try:
-        await query.answer("Готовлю черновик…")
+        await acknowledge_draft(query, "Готовлю черновик…")
         try:
             async with asyncio.timeout(30):
                 body = await generate(secrets.deepseek_api_key, data["settings"].draft_profile, order)

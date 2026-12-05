@@ -552,7 +552,8 @@ def main() -> None:
     )
 
     log.info("запуск, проверка каждые %s мин", settings.check_every_minutes)
-    app.run_polling(poll_interval=settings.poll_interval_seconds, drop_pending_updates=True)
+    # Telegram держит запрос открытым до timeout и возвращает его сразу при нажатии.
+    app.run_polling(timeout=settings.poll_interval_seconds, poll_interval=0, drop_pending_updates=True)
 
 
 if __name__ == "__main__":
