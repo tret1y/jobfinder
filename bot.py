@@ -18,6 +18,7 @@ from telegram.ext import (
 )
 
 from filter import classify
+from drafts import on_draft
 from settings import Settings, ensure_env_permissions, load_secrets, load_settings
 from sources import kwork_mail
 from sources.freelancly import fetch_section
@@ -308,6 +309,9 @@ async def _send_order(
             await ctx.bot.send_message(
                 chat_id=chat_id,
                 text=body,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                    "Черновик отклика", callback_data=f"draft:{row_id}"
+                )]]) if secrets.deepseek_api_key else None,
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
             )
@@ -539,6 +543,7 @@ def main() -> None:
     app.add_handler(CommandHandler("retry", cmd_retry))
     app.add_handler(CommandHandler("check", cmd_check, block=False))
     app.add_handler(CallbackQueryHandler(on_toggle, pattern=r"^toggle:"))
+    app.add_handler(CallbackQueryHandler(on_draft, pattern=r"^draft:[1-9][0-9]{0,17}$", block=False))
 
     app.job_queue.run_repeating(
         scheduled,

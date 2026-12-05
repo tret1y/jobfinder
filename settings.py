@@ -52,6 +52,7 @@ class Settings:
     channels: list[Channel]
     sources_enabled: bool
     freelancly_sections: list[str]
+    draft_profile: str = ""
 
 
 def load_secrets() -> Secrets:
@@ -102,6 +103,7 @@ def load_settings(path: Path = CONFIG_PATH) -> Settings:
     behavior = raw.get("behavior", {})
     sources = raw.get("sources", {})
     return Settings(
+        draft_profile=str(raw.get("drafts", {}).get("profile", "")).strip(),
         poll_interval_seconds=int(raw.get("telegram", {}).get("poll_interval_seconds", 30)),
         check_every_minutes=int(behavior.get("check_every_minutes", 10)),
         posts_per_channel=int(behavior.get("posts_per_channel", 30)),

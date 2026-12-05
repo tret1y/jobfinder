@@ -35,6 +35,13 @@ CREATE TABLE IF NOT EXISTS category_state (
     title   TEXT
 );
 
+CREATE TABLE IF NOT EXISTS drafts (
+    post_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (post_id, chat_id)
+);
+
 CREATE TABLE IF NOT EXISTS custom_keywords (
     category_key TEXT NOT NULL,
     keyword      TEXT NOT NULL,
@@ -114,6 +121,19 @@ class Store:
     def mark_sent(self, row_id: int) -> None:
         self._conn.execute("UPDATE posts SET sent = 1 WHERE id = ?", (row_id,))
         self._conn.commit()
+
+    def draft_order(self, row_id: int, chat_id: int):
+        return self._conn.execute(
+            """SELECT p.text, p.categories, drafts.body AS cached FROM posts p
+               JOIN deliveries d ON d.post_id = p.id
+               LEFT JOIN drafts ON drafts.post_id = p.id AND drafts.chat_id = d.chat_id
+               WHERE p.id = ? AND d.chat_id = ? AND d.delivered = 1""",
+            (row_id, chat_id),
+        ).fetchone()
+
+    def save_draft(self, row_id: int, chat_id: int, body: str) -> None:
+        with self._conn:
+            self._conn.execute("INSERT INTO drafts VALUES (?, ?, ?)", (row_id, chat_id, body))
 
     def pending(self, limit: int = 20, max_attempts: int = 5, max_age_hours: int = 48) -> list[sqlite3.Row]:
         """Заказы, которые не удалось отправить в прошлые проходы.

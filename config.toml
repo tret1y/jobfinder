@@ -1,3 +1,7 @@
+[drafts]
+# Optional freelancer profile for proposal drafts.
+profile = ""
+
 # Конфигурация бота jobfinder.
 # Секреты (токен бота, ключи API) живут в .env, здесь их быть не должно.
 

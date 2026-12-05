@@ -20,7 +20,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.store.close)
         self.settings = replace(load_settings(), sources_enabled=False)
         data = dict(settings=self.settings, store=self.store,
-                    secrets=SimpleNamespace(recipients=[11, 22], owner_id=11))
+                    secrets=SimpleNamespace(recipients=[11, 22], owner_id=11, deepseek_api_key=None))
         self.send = AsyncMock()
         self.ctx = SimpleNamespace(application=SimpleNamespace(bot_data=data),
                                    bot=SimpleNamespace(send_message=self.send))
