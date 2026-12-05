@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -61,7 +62,26 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 _SILENCE_THRESHOLD = 3
 
 
-async def collect(ctx: ContextTypes.DEFAULT_TYPE) -> None:
+@dataclass
+class RunStats:
+    found: int = 0
+    delivered: int = 0
+    source_errors: int = 0
+
+
+async def collect(ctx: ContextTypes.DEFAULT_TYPE) -> RunStats | None:
+    data = ctx.application.bot_data
+    lock = data.setdefault("collect_lock", asyncio.Lock())
+    if lock.locked():
+        return None
+    async with lock:
+        stats = RunStats()
+        await _collect(ctx, stats)
+        data["store"].set_kv("last_run", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        return stats
+
+
+async def _collect(ctx: ContextTypes.DEFAULT_TYPE, stats: RunStats) -> None:
     settings: Settings = ctx.application.bot_data["settings"]
     store: Store = ctx.application.bot_data["store"]
 
@@ -71,7 +91,7 @@ async def collect(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     # больше не даст его обработать как новый.
     # max_attempts спасает от вечного ретрая, если получатель заблокировал
     # бота: после N попыток запись снимается с очереди.
-    for row in store.pending(max_attempts=MAX_SEND_ATTEMPTS):
+    for row in store.pending(max_attempts=MAX_SEND_ATTEMPTS, max_age_hours=settings.max_age_hours):
         pending_post = Post(
             source=row["source"],
             post_id=row["post_id"],
@@ -80,7 +100,7 @@ async def collect(ctx: ContextTypes.DEFAULT_TYPE) -> None:
             published_at=row["published_at"],
         )
         categories = row["categories"].split(",") if row["categories"] else []
-        await _send_order(ctx, row["id"], pending_post, categories, "job", row["source"])
+        stats.delivered += await _send_order(ctx, row["id"], pending_post, categories, "job", row["source"])
 
     # Состояния категорий читаем один раз за проход: внутри прохода они
     # не меняются, а вызов на каждый из 15 источников — лишние запросы к БД.
@@ -94,15 +114,20 @@ async def collect(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     async with httpx.AsyncClient(follow_redirects=True) as client:
         # 1. Агрегатор freelancly — основной поток (FL.ru, Kwork, Freelance.ru).
         for section in settings.freelancly_sections:
+            source = f"freelancly/{section}"
             try:
                 posts = await fetch_section(client, section)
             except Exception as exc:  # noqa: BLE001
                 log.warning("freelancly/%s: %s", section, exc)
+                _source_health(store, source, "ошибка чтения", False)
+                stats.source_errors += 1
                 posts = []
+            else:
+                _source_health(store, source, f"получено {len(posts)}", bool(posts))
             if not posts:
                 log.warning("freelancly/%s: заказы не получены", section)
             total_fetched += len(posts)
-            await _process_posts(ctx, posts, "job", f"freelancly/{section}")
+            await _process_posts(ctx, posts, "job", source, stats)
             await asyncio.sleep(settings.throttle_seconds)
 
         # 2. Telegram-каналы — дополнительный поток.
@@ -111,6 +136,8 @@ async def collect(ctx: ContextTypes.DEFAULT_TYPE) -> None:
                 continue
             result = await fetch_channel(client, channel.name, channel.kind)
             if result.error:
+                _source_health(store, channel.name, result.error[:100], False)
+                stats.source_errors += 1
                 log.warning("источник %s: %s", channel.name, result.error)
                 await asyncio.sleep(settings.throttle_seconds)
                 continue
@@ -118,11 +145,20 @@ async def collect(ctx: ContextTypes.DEFAULT_TYPE) -> None:
             # проход. t.me/s/<канал> и так отдаёт не больше ~20, но ограничение
             # из конфига должно реально что-то ограничивать, а не просто лежать.
             posts = result.posts[: settings.posts_per_channel]
+            _source_health(store, channel.name, f"получено {len(posts)}", bool(posts))
             total_fetched += len(posts)
-            await _process_posts(ctx, posts, channel.kind, channel.name)
+            await _process_posts(ctx, posts, channel.kind, channel.name, stats)
             await asyncio.sleep(settings.throttle_seconds)
 
     await _check_silence(ctx, total_fetched)
+
+
+def _source_health(store: Store, source: str, message: str, has_posts: bool) -> None:
+    store.set_kv(f"health:{source}", message)
+    misses = 0 if has_posts else int(store.get_kv(f"misses:{source}") or 0) + 1
+    store.set_kv(f"misses:{source}", str(misses))
+    if has_posts:
+        store.set_kv(f"last_posts:{source}", datetime.now(timezone.utc).strftime("%d.%m %H:%M UTC"))
 
 
 async def _check_silence(ctx: ContextTypes.DEFAULT_TYPE, total_fetched: int) -> None:
@@ -155,6 +191,7 @@ async def _process_posts(
     posts: list,
     kind: str,
     channel_name: str,
+    stats: RunStats,
 ) -> None:
     settings: Settings = ctx.application.bot_data["settings"]
     store: Store = ctx.application.bot_data["store"]
@@ -184,10 +221,13 @@ async def _process_posts(
         too_old = _is_too_old(post.published_at, settings.max_age_hours)
 
         match = classify(post.text, settings, category_states, budget_hint=post.budget)
-        row_id = store.add_post(post, match.categories, match.excluded_by)
-        if row_id is None or not match.is_relevant or too_old:
+        row_id = store.add_post(post, match.categories, "устарел" if too_old else match.excluded_by)
+        if row_id is None:
             continue
-        await _send_order(ctx, row_id, post, match.categories, kind, channel_name)
+        stats.found += 1
+        if not match.is_relevant or too_old:
+            continue
+        stats.delivered += await _send_order(ctx, row_id, post, match.categories, kind, channel_name)
 
 
 async def _send_order(
@@ -197,7 +237,7 @@ async def _send_order(
     categories: list[str],
     kind: str,
     channel_name: str,
-) -> None:
+) -> int:
     settings: Settings = ctx.application.bot_data["settings"]
     secrets = ctx.application.bot_data["secrets"]
     store: Store = ctx.application.bot_data["store"]
@@ -227,9 +267,15 @@ async def _send_order(
 
     # У каждого получателя — свой try: сбой у одного (заблокировал бота,
     # «chat not found») не должен останавливать рассылку остальным.
-    sent_any = False
+    delivered = 0
     last_error = ""
-    for chat_id in secrets.recipients:
+    for chat_id in store.outstanding(row_id, secrets.recipients, MAX_SEND_ATTEMPTS):
+        if _is_too_old(post.published_at, settings.max_age_hours):
+            if store.any_delivered(row_id):
+                store.mark_sent(row_id)
+            else:
+                store.give_up(row_id, "устарел")
+            return delivered
         try:
             await ctx.bot.send_message(
                 chat_id=chat_id,
@@ -237,26 +283,22 @@ async def _send_order(
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
             )
-            sent_any = True
+
         except Exception as exc:  # noqa: BLE001 — не хотим ронять цикл из-за одного получателя
             last_error = str(exc)[:200]
             log.error("не удалось отправить заказ %s получателю %s: %s", row_id, chat_id, exc)
+            store.record_delivery(row_id, chat_id, False)
+        else:
+            store.record_delivery(row_id, chat_id, True)
+            delivered += 1
         await asyncio.sleep(0.3)  # не упираться в лимит Telegram на сообщения в секунду
 
-    # sent=1 только при реальной отправке: иначе неудачный заказ навсегда
-    # потерян — post_seen() больше не даст его обработать как новый.
-    # Непосланные заказы подхватит store.pending() на следующем проходе.
-    if sent_any:
-        store.mark_sent(row_id)
-        return
-
-    # Не дошло ни до одного получателя. Считаем попытку: если их накопилось
-    # слишком много (например, получатель заблокировал бота и конфиг
-    # поправлен не будет), запись выходит из очереди вместо вечного ретрая.
-    attempts = store.bump_attempt(row_id)
-    if attempts >= MAX_SEND_ATTEMPTS:
-        store.give_up(row_id, f"{attempts} попыток, последний сбой: {last_error}")
-        log.error("заказ %s снят с очереди после %s попыток", row_id, attempts)
+    if not store.outstanding(row_id, secrets.recipients, MAX_SEND_ATTEMPTS):
+        if store.any_delivered(row_id):
+            store.mark_sent(row_id)
+        else:
+            store.give_up(row_id, last_error or "исчерпаны попытки")
+    return delivered
 
 
 # ─── команды ───────────────────────────────────────────────────────────────
@@ -289,6 +331,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         "/categories — включить или выключить категории\n"
         "/status — что происходит сейчас\n"
         "/pause и /resume — остановить и возобновить поиск\n"
+        "/retry — вернуть недоставленные сообщения в очередь\n"
         "/check — проверить источники прямо сейчас"
     )
 
@@ -350,6 +393,19 @@ async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         f"Активные категории: {', '.join(active) if active else 'нет'}",
         f"Источников подключено: {sum(1 for c in settings.channels if c.enabled)}",
     ]
+    if settings.sources_enabled:
+        names = [f"freelancly/{section}" for section in settings.freelancly_sections]
+        names.extend(c.name for c in settings.channels if c.enabled)
+        for name in names:
+            state = store.get_kv(f"health:{name}") or "ещё не проверялся"
+            last_posts = store.get_kv(f"last_posts:{name}") or "ещё не было"
+            misses = int(store.get_kv(f"misses:{name}") or 0)
+            warning = f" ⚠️ без постов {misses} проверок" if misses >= _SILENCE_THRESHOLD else ""
+            lines.append(f"{name}: {state}; посты: {last_posts}{warning}")
+    failed = store.retryable_deliveries(secrets.recipients, MAX_SEND_ATTEMPTS, settings.max_age_hours)
+    lines.append(f"Недоставленных сообщений с исчерпанными попытками (актуальные): {failed}")
+    if failed:
+        lines.append("/retry — вернуть их в очередь")
     if silent and silent != "0":
         lines.append(
             f"⚠️ Источники молчат уже {silent} проход(ов) подряд — "
@@ -374,6 +430,25 @@ async def cmd_resume(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("Поиск возобновлён.")
 
 
+async def cmd_retry(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_owner(update, ctx):
+        return
+    data = ctx.application.bot_data
+    lock = data.setdefault("collect_lock", asyncio.Lock())
+    if lock.locked():
+        await update.message.reply_text("Идёт проверка. Повторите /retry после её окончания.")
+        return
+    async with lock:
+        count = data["store"].retryable_deliveries(
+            data["secrets"].recipients, MAX_SEND_ATTEMPTS, data["settings"].max_age_hours,
+            requeue=True,
+        )
+    await update.message.reply_text(
+        f"Возвращено в очередь: {count}. Отправка при следующей проверке."
+        if count else "Актуальных сообщений для повторной отправки нет."
+    )
+
+
 async def cmd_check(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_owner(update, ctx):
         return
@@ -381,16 +456,20 @@ async def cmd_check(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if store.get_kv("paused") == "1":
         await update.message.reply_text("Поиск на паузе, сначала /resume.")
         return
-    await update.message.reply_text("Проверяю источники…")
-    store.set_kv("last_run", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-    await collect(ctx)
+    stats = await collect(ctx)
+    if stats is None:
+        await update.message.reply_text("Проверка уже идёт.")
+    else:
+        await update.message.reply_text(
+            f"Новых постов: {stats.found}. Доставлено сообщений: {stats.delivered}. "
+            f"Ошибок источников: {stats.source_errors}."
+        )
 
 
 async def scheduled(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     store: Store = ctx.application.bot_data["store"]
     if store.get_kv("paused") == "1":
         return
-    store.set_kv("last_run", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     await collect(ctx)
 
 
@@ -420,7 +499,8 @@ def main() -> None:
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("pause", cmd_pause))
     app.add_handler(CommandHandler("resume", cmd_resume))
-    app.add_handler(CommandHandler("check", cmd_check))
+    app.add_handler(CommandHandler("retry", cmd_retry))
+    app.add_handler(CommandHandler("check", cmd_check, block=False))
     app.add_handler(CallbackQueryHandler(on_toggle, pattern=r"^toggle:"))
 
     app.job_queue.run_repeating(

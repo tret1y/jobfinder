@@ -53,12 +53,8 @@ def _text(el) -> str:
 
 async def fetch_section(client: httpx.AsyncClient, section: str) -> list[Post]:
     url = f"{BASE}/orders/{section}"
-    try:
-        resp = await client.get(url, headers=_REQUEST_HEADERS, timeout=25)
-    except httpx.HTTPError:
-        return []
-    if resp.status_code != 200:
-        return []
+    resp = await client.get(url, headers=_REQUEST_HEADERS, timeout=25)
+    resp.raise_for_status()
 
     soup = BeautifulSoup(resp.text, "html.parser")
     posts: list[Post] = []

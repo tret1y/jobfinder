@@ -21,6 +21,14 @@ CREATE TABLE IF NOT EXISTS posts (
     UNIQUE(source, post_id)
 );
 
+CREATE TABLE IF NOT EXISTS deliveries (
+    post_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    delivered INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (post_id, chat_id)
+);
+
 CREATE TABLE IF NOT EXISTS category_state (
     key     TEXT PRIMARY KEY,
     enabled INTEGER NOT NULL,
@@ -126,16 +134,52 @@ class Store:
             ).fetchall()
         )
 
-    def bump_attempt(self, row_id: int) -> int:
-        """Увеличивает счётчик попыток отправки. Возвращает новое значение."""
-        self._conn.execute(
-            "UPDATE posts SET send_attempts = send_attempts + 1 WHERE id = ?", (row_id,)
-        )
-        self._conn.commit()
-        row = self._conn.execute(
-            "SELECT send_attempts FROM posts WHERE id = ?", (row_id,)
-        ).fetchone()
-        return int(row["send_attempts"]) if row else 0
+    def outstanding(self, row_id: int, recipients: list[int], limit: int) -> list[int]:
+        states = {r["chat_id"]: r for r in self._conn.execute(
+            "SELECT * FROM deliveries WHERE post_id = ?", (row_id,)
+        )}
+        return [chat for chat in dict.fromkeys(recipients)
+                if chat not in states or
+                (not states[chat]["delivered"] and states[chat]["attempts"] < limit)]
+
+    def record_delivery(self, row_id: int, chat_id: int, delivered: bool) -> None:
+        with self._conn:
+            self._conn.execute(
+                """INSERT INTO deliveries (post_id, chat_id, delivered, attempts)
+                   VALUES (?, ?, ?, 1) ON CONFLICT(post_id, chat_id) DO UPDATE SET
+                   delivered = excluded.delivered, attempts = deliveries.attempts + 1""",
+                (row_id, chat_id, int(delivered)),
+            )
+
+    def retryable_deliveries(self, recipients: list[int], attempts: int, hours: int,
+                             *, requeue: bool = False) -> int:
+        """Число актуальных недоставок текущим получателям; при запросе вернуть в очередь."""
+        if not recipients:
+            return 0
+        slots = ",".join("?" for _ in recipients)
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+        with self._conn:
+            rows = self._conn.execute(
+                f"""SELECT d.post_id, d.chat_id FROM deliveries d JOIN posts p ON p.id = d.post_id
+                    WHERE d.delivered = 0 AND d.attempts >= ? AND d.chat_id IN ({slots})
+                    AND julianday(p.fetched_at) >= julianday(?)
+                    AND coalesce(julianday(p.published_at), julianday(p.fetched_at)) >= julianday(?)""",
+                (attempts, *recipients, cutoff, cutoff),
+            ).fetchall()
+            if requeue:
+                self._conn.executemany(
+                    "UPDATE deliveries SET attempts = 0 WHERE post_id = ? AND chat_id = ?", rows)
+                self._conn.executemany(
+                    "UPDATE posts SET sent = 0, excluded_by = NULL, send_attempts = 0 WHERE id = ?",
+                    [(post_id,) for post_id in {r["post_id"] for r in rows}],
+                )
+        return len(rows)
+
+    def any_delivered(self, row_id: int) -> bool:
+        return bool(self._conn.execute(
+            "SELECT 1 FROM deliveries WHERE post_id = ? AND delivered = 1 LIMIT 1",
+            (row_id,),
+        ).fetchone())
 
     def give_up(self, row_id: int, reason: str) -> None:
         """Помечает запись как безнадёжную, чтобы она вышла из очереди."""
