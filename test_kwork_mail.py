@@ -26,3 +26,12 @@ class KworkMailTests(unittest.TestCase):
         post, = parse_projects(self.message("Python API https://kwork.ru/projects/99", "plain"))
         self.assertEqual(post.text, "Python API")
         self.assertEqual(post.published_at, "2026-12-05T10:00:00+00:00")
+
+    def test_digest_offer_links(self):
+        raw = self.message('<table><tr><td><a href="https://kwork.ru/new_offer?project=42">'
+                           'ИИ-визуализация</a><p>Дизайн</p></td><td>Покупатель</td>'
+                           '<td>30 000 ₽</td></tr></table>', "html")
+        post, = parse_projects(raw)
+        self.assertEqual(post.url, "https://kwork.ru/projects/42")
+        self.assertEqual(post.budget, "30 000 ₽")
+        self.assertIn("ИИ-визуализация", post.text)
